@@ -20,12 +20,15 @@ export interface UsageStats {
 	turns: number;
 }
 
+export const SUBAGENT_CHILD_ENV = "AGENT_MAGIC_SUBAGENT_CHILD";
+
 export interface RunSubagentOptions {
 	cwd: string;
 	task: string;
 	systemPrompt: string;
 	model?: string;
 	tools?: string[];
+	localReadOnly?: boolean;
 	signal?: AbortSignal;
 	onProgress?: (state: {
 		text: string;
@@ -100,13 +103,18 @@ export async function runSubagent(
 	options: RunSubagentOptions,
 ): Promise<RunSubagentResult> {
 	const args = ["--mode", "json", "-p", "--no-session"];
+	if (options.localReadOnly) args.push("--no-extensions", "--no-mcp");
 	if (options.model) args.push("--model", options.model);
 	if (options.tools && options.tools.length > 0)
 		args.push("--tools", options.tools.join(","));
 
 	const promptFile = createPromptFile(options.systemPrompt);
 	if (promptFile) args.push("--append-system-prompt", promptFile.file);
-	args.push(options.task);
+	// Pi still expands @file arguments after the option terminator.
+	const task = options.task.startsWith("@")
+		? `Task: ${options.task}`
+		: options.task;
+	args.push("--", task);
 
 	const messages: Message[] = [];
 	const toolCalls: SubagentToolCall[] = [];
@@ -133,12 +141,23 @@ export async function runSubagent(
 			const proc = spawn("pi", args, {
 				cwd: options.cwd,
 				shell: false,
+				env: { ...process.env, [SUBAGENT_CHILD_ENV]: "1" },
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 			let settled = false;
+			let killTimer: ReturnType<typeof setTimeout> | undefined;
+			const kill = () => {
+				aborted = true;
+				proc.kill("SIGTERM");
+				// `killed` only confirms signal delivery, not that the process exited.
+				killTimer = setTimeout(() => proc.kill("SIGKILL"), 2000);
+				killTimer.unref();
+			};
 			const resolveOnce = (code: number) => {
 				if (settled) return;
 				settled = true;
+				clearTimeout(killTimer);
+				options.signal?.removeEventListener("abort", kill);
 				resolve(code);
 			};
 
@@ -218,9 +237,9 @@ export async function runSubagent(
 				stderr += data.toString();
 			});
 
-			proc.on("close", (code) => {
+			proc.on("close", (code, signal) => {
 				if (buffer.trim()) processLine(buffer);
-				resolveOnce(code ?? 0);
+				resolveOnce(code ?? (signal ? 1 : 0));
 			});
 
 			proc.on("error", (error) => {
@@ -229,32 +248,19 @@ export async function runSubagent(
 				resolveOnce(1);
 			});
 
-			if (options.signal) {
-				const kill = () => {
-					aborted = true;
-					proc.kill("SIGTERM");
-					setTimeout(() => {
-						if (!proc.killed) proc.kill("SIGKILL");
-					}, 2000);
-				};
-				if (options.signal.aborted) kill();
-				else options.signal.addEventListener("abort", kill, { once: true });
-			}
+			if (options.signal?.aborted) kill();
+			else options.signal?.addEventListener("abort", kill, { once: true });
 		});
 
-		if (aborted) {
-			throw new Error("Subagent aborted");
-		}
-
 		return {
-			exitCode,
+			exitCode: aborted ? 1 : exitCode,
 			stderr,
 			messages,
 			finalText,
 			toolCalls,
 			usage,
 			malformedJsonLines,
-			stopReason,
+			stopReason: aborted ? "aborted" : stopReason,
 			errorMessage,
 			model,
 		};
